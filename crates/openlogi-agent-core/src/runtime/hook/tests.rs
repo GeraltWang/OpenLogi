@@ -61,16 +61,16 @@ fn test_dispatcher() -> (
 }
 
 /// A hold of `press` begun now.
-fn held(press: PressToken) -> PressPhase {
+fn held(button: ButtonId, press: PressToken) -> PressPhase {
     PressPhase::HeldAsGesture {
-        hold: GestureHold::new(press, Instant::now()),
+        hold: GestureHold::new(button, press, Instant::now()),
     }
 }
 
 /// A hold of `press` already past the swipe gate, so its next long-enough
 /// motion commits.
-fn held_for_swipe(press: PressToken) -> PressPhase {
-    let mut hold = GestureHold::new(press, Instant::now());
+fn held_for_swipe(button: ButtonId, press: PressToken) -> PressPhase {
+    let mut hold = GestureHold::new(button, press, Instant::now());
     hold.swipe.backdate_hold_for_test();
     PressPhase::HeldAsGesture { hold }
 }
@@ -92,7 +92,7 @@ fn press_transition_truth_table() {
     use EventDisposition::{PassThrough, Suppress};
     let phases = || {
         [
-            (held(token(1, ButtonId::Back)), Suppress),
+            (held(ButtonId::Back, token(1, ButtonId::Back)), Suppress),
             (PressPhase::Suppressed, Suppress),
             (PressPhase::Diverted(DivertedPress::Echo), Suppress),
             (
@@ -144,7 +144,10 @@ fn press_transition_truth_table() {
 fn accumulate_tags_a_committed_swipe_with_the_held_press() {
     let mut presses = ButtonPresses::default();
     let press = token(1, ButtonId::Back);
-    presses.press(ButtonId::Back, held_for_swipe(press.clone()));
+    presses.press(
+        ButtonId::Back,
+        held_for_swipe(ButtonId::Back, press.clone()),
+    );
 
     assert_eq!(
         presses.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -169,7 +172,10 @@ fn a_same_button_repress_restarts_the_stale_hold() {
         presses.admit_gesture(ButtonId::Back, now),
         HoldAdmission::Begin
     ));
-    presses.press(ButtonId::Back, held(token(1, ButtonId::Back)));
+    presses.press(
+        ButtonId::Back,
+        held(ButtonId::Back, token(1, ButtonId::Back)),
+    );
 
     let replacement = token(2, ButtonId::Back);
     assert!(
@@ -179,7 +185,10 @@ fn a_same_button_repress_restarts_the_stale_hold() {
         ),
         "a same-button re-press is proof of a lost release"
     );
-    presses.press(ButtonId::Back, held_for_swipe(replacement.clone()));
+    presses.press(
+        ButtonId::Back,
+        held_for_swipe(ButtonId::Back, replacement.clone()),
+    );
     assert_eq!(
         presses.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
         Some((replacement, ButtonId::Back, GestureDirection::Right))
@@ -193,7 +202,7 @@ fn an_aged_hold_yields_to_a_new_buttons_press() {
     presses.press(
         ButtonId::Back,
         PressPhase::HeldAsGesture {
-            hold: GestureHold::new(token(1, ButtonId::Back), pressed_at),
+            hold: GestureHold::new(ButtonId::Back, token(1, ButtonId::Back), pressed_at),
         },
     );
     assert!(
@@ -214,7 +223,10 @@ fn an_aged_hold_yields_to_a_new_buttons_press() {
         panic!("an aged hold must yield to a new press");
     };
     assert_eq!(stale, token(1, ButtonId::Back));
-    presses.press(ButtonId::Forward, held_for_swipe(replacement.clone()));
+    presses.press(
+        ButtonId::Forward,
+        held_for_swipe(ButtonId::Forward, replacement.clone()),
+    );
     assert_eq!(
         presses.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
         Some((replacement, ButtonId::Forward, GestureDirection::Right))
@@ -229,7 +241,10 @@ fn an_aged_hold_yields_to_a_new_buttons_press() {
 fn begin_is_first_wins_while_a_hold_is_active() {
     let mut presses = ButtonPresses::default();
     let first = token(1, ButtonId::Back);
-    presses.press(ButtonId::Back, held_for_swipe(first.clone()));
+    presses.press(
+        ButtonId::Back,
+        held_for_swipe(ButtonId::Back, first.clone()),
+    );
     assert!(
         matches!(
             presses.admit_gesture(ButtonId::Forward, Instant::now()),
@@ -258,7 +273,7 @@ fn begin_is_first_wins_while_a_hold_is_active() {
 fn end_matches_the_held_button_and_returns_its_token() {
     let mut presses = ButtonPresses::default();
     let press = token(1, ButtonId::Back);
-    presses.press(ButtonId::Back, held(press.clone()));
+    presses.press(ButtonId::Back, held(ButtonId::Back, press.clone()));
     assert_eq!(ended_hold(presses.release(ButtonId::Forward)), None);
     assert_eq!(
         ended_hold(presses.release(ButtonId::Back)),
@@ -272,7 +287,10 @@ fn end_matches_the_held_button_and_returns_its_token() {
 #[test]
 fn an_interrupt_ends_the_hold_before_it_commits_a_phantom_swipe() {
     let mut presses = ButtonPresses::default();
-    presses.press(ButtonId::Back, held_for_swipe(token(1, ButtonId::Back)));
+    presses.press(
+        ButtonId::Back,
+        held_for_swipe(ButtonId::Back, token(1, ButtonId::Back)),
+    );
     presses.press(ButtonId::Forward, PressPhase::Suppressed);
     presses.interrupt();
 

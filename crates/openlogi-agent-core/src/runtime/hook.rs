@@ -167,9 +167,9 @@ struct GestureHold {
 
 impl GestureHold {
     /// Hold the press the accepted lifecycle `Down` returned.
-    fn new(press: PressToken, now: Instant) -> Self {
+    fn new(button: ButtonId, press: PressToken, now: Instant) -> Self {
         let mut swipe = SwipeAccumulator::default();
-        swipe.begin();
+        swipe.begin(button);
         Self {
             started_at: now,
             press,
@@ -502,7 +502,7 @@ fn start_press(
                 return dispatcher.try_hook_button_down(id, None, target).map_or(
                     PressPhase::Passthrough,
                     |press| PressPhase::HeldAsGesture {
-                        hold: GestureHold::new(press, now),
+                        hold: GestureHold::new(id, press, now),
                     },
                 );
             }

@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use super::GestureDirection;
+use super::{ButtonId, GestureDirection};
 
 /// Minimum dominant-axis travel (raw-XY units) before a held gesture commits to
 /// a direction. Tuned to match Logitech Options+'s responsiveness.
@@ -28,10 +28,9 @@ pub const GESTURE_REPEAT_DISTANCE: i32 = 12 * GESTURE_SWIPE_THRESHOLD;
 /// How long the pointer must rest mid-hold to end a stroke: the next swipe then
 /// starts fresh and may repeat the last direction at the normal threshold.
 pub const GESTURE_REARM_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
-/// Minimum time a gesture button must be held before its travel can commit to a
-/// swipe. Distinguishes a deliberate hold-and-swipe from a quick click whose
-/// cursor happened to be moving. Shared by both gesture paths (the HID++ thumb
-/// pad and the OS-hook Back/Forward buttons).
+/// Minimum hold time for controls other than the dedicated thumb gesture button.
+/// Keeps ordinary clicks with cursor movement from committing a swipe. The thumb
+/// button instead commits as soon as travel establishes a direction.
 pub const GESTURE_HOLD_FOR_SWIPE: std::time::Duration = std::time::Duration::from_millis(160);
 
 /// Classify the *running* raw-XY travel of a held gesture button into a
@@ -84,21 +83,21 @@ pub fn detect_swipe(dx: i32, dy: i32) -> Option<GestureDirection> {
 /// HID++ gesture sources (`openlogi-hid`'s `0x1b04` raw-XY divert) and the
 /// OS-hook Middle/Back/Forward buttons (`openlogi-agent-core`'s CGEventTap). A gesture
 /// button's hold accumulates travel; the instant the dominant axis commits a
-/// direction — after the button has been held [`GESTURE_HOLD_FOR_SWIPE`], so a
-/// quick click whose cursor drifted doesn't count — [`Self::accumulate`] returns
-/// that direction exactly once, like Logitech Options+. A hold that never
+/// direction — immediately for the dedicated thumb button, after
+/// [`GESTURE_HOLD_FOR_SWIPE`] for other controls — [`Self::accumulate`] returns
+/// that direction, like Logitech Options+. A hold that never
 /// commits is a plain click, reported by [`Self::end`].
 ///
 /// The two paths differ only in *what identifies the held control* (a
-/// [`ButtonId`](super::ButtonId) for the OS hook, a diverted CID for the HID++ gesture control), so each owns
+/// [`ButtonId`] for the OS hook, a diverted CID for the HID++ gesture control), so each owns
 /// that and embeds this for the shared travel logic. Keeping the logic in one
 /// place is deliberate: the two copies it replaced had already drifted apart
 /// (one resolved a swipe only on release), which mis-fired the click.
 #[derive(Debug, Default)]
 pub struct SwipeAccumulator {
-    /// When the current hold began, or `None` when not holding. Gates a
-    /// deliberate swipe against a quick click whose cursor happened to move.
-    held_since: Option<Instant>,
+    /// Earliest instant travel may commit, or `None` when not holding.
+    /// The deadline is selected once from the physical button at press time.
+    swipe_after: Option<Instant>,
     /// Accumulated raw-XY travel since the hold began (saturating, so an
     /// arbitrarily long hold can never overflow).
     dx: i32,
@@ -122,8 +121,16 @@ pub struct SwipeAccumulator {
 
 impl SwipeAccumulator {
     /// Begin a fresh hold, resetting the travel accumulator and commit state.
-    pub fn begin(&mut self) {
-        self.held_since = Some(Instant::now());
+    pub fn begin(&mut self, button: ButtonId) {
+        self.begin_at(button, Instant::now());
+    }
+
+    fn begin_at(&mut self, button: ButtonId, now: Instant) {
+        self.swipe_after = Some(if button == ButtonId::GestureButton {
+            now
+        } else {
+            now + GESTURE_HOLD_FOR_SWIPE
+        });
         self.dx = 0;
         self.dy = 0;
         self.fired = false;
@@ -137,16 +144,19 @@ impl SwipeAccumulator {
     /// so callers can do rising/falling-edge detection without a second flag.
     #[must_use]
     pub fn is_holding(&self) -> bool {
-        self.held_since.is_some()
+        self.swipe_after.is_some()
     }
 
     /// Feed a pointer-move / raw-XY delta into the current hold. Returns
-    /// `Some(direction)` the instant travel commits (only after the hold passes
-    /// [`GESTURE_HOLD_FOR_SWIPE`]), then restarts travel so the same hold can
+    /// `Some(direction)` the instant travel commits and the button's hold gate
+    /// permits it, then restarts travel so the same hold can
     /// commit again; `None` while still too short or not holding.
     pub fn accumulate(&mut self, dx: i32, dy: i32) -> Option<GestureDirection> {
-        self.held_since?;
-        let now = Instant::now();
+        self.accumulate_at(dx, dy, Instant::now())
+    }
+
+    fn accumulate_at(&mut self, dx: i32, dy: i32, now: Instant) -> Option<GestureDirection> {
+        let swipe_after = self.swipe_after?;
         if self
             .moved_at
             .is_some_and(|t| now.saturating_duration_since(t) >= GESTURE_REARM_PAUSE)
@@ -229,10 +239,9 @@ impl SwipeAccumulator {
             Some(GestureDirection::Up) => self.dy = self.dy.max(0),
             Some(GestureDirection::Click) | None => {}
         }
-        let held_long_enough = self
-            .held_since
-            .is_some_and(|t| t.elapsed() >= GESTURE_HOLD_FOR_SWIPE);
-        if held_long_enough && let Some(dir) = detect_swipe(self.dx, self.dy) {
+        if now >= swipe_after
+            && let Some(dir) = detect_swipe(self.dx, self.dy)
+        {
             self.fired = true;
             self.last = Some(dir);
             self.repeat = 0;
@@ -249,19 +258,18 @@ impl SwipeAccumulator {
     /// action — and `false` when a swipe already fired mid-motion, or when there
     /// was no hold to end (a stray release reports no click).
     pub fn end(&mut self) -> bool {
-        let was_click = self.held_since.is_some() && !self.fired;
-        self.held_since = None;
+        let was_click = self.swipe_after.is_some() && !self.fired;
+        self.swipe_after = None;
         was_click
     }
 
-    /// Test-only seam: backdate the current hold so its [`GESTURE_HOLD_FOR_SWIPE`]
-    /// gate is already satisfied, letting a test exercise a committed swipe
-    /// without sleeping. Real code never calls this — [`Self::begin`] records the
-    /// true start instant. A no-op when not currently holding.
+    /// Test-only seam: make the current hold eligible to swipe without sleeping.
+    /// Real code never calls this; [`Self::begin`] selects the button's deadline.
+    /// A no-op when not currently holding.
     #[doc(hidden)]
     pub fn backdate_hold_for_test(&mut self) {
-        if self.held_since.is_some() {
-            self.held_since = Instant::now().checked_sub(GESTURE_HOLD_FOR_SWIPE * 2);
+        if self.swipe_after.is_some() {
+            self.swipe_after = Some(Instant::now());
         }
     }
 
@@ -384,7 +392,7 @@ mod tests {
     #[test]
     fn accumulator_commits_a_direction_once_after_the_hold_gate() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         // A clear rightward swipe commits exactly once, mid-motion.
         assert_eq!(
@@ -398,7 +406,7 @@ mod tests {
     #[test]
     fn accumulator_chains_reversals_within_one_hold() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         let t = GESTURE_SWIPE_THRESHOLD + 10;
         // Each reversal fires at the normal threshold (issue #1634).
@@ -411,7 +419,7 @@ mod tests {
     #[test]
     fn accumulator_continuous_swipe_keeps_stepping() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -429,7 +437,7 @@ mod tests {
     #[test]
     fn accumulator_diagonal_motion_does_not_repeat() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -445,7 +453,7 @@ mod tests {
     #[test]
     fn accumulator_large_report_carries_into_the_next_repeat() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -463,7 +471,7 @@ mod tests {
     #[test]
     fn accumulator_carried_travel_keeps_its_drift() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -485,7 +493,7 @@ mod tests {
     #[test]
     fn accumulator_backtracking_takes_back_drift() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -504,7 +512,7 @@ mod tests {
     #[test]
     fn accumulator_keeps_sideways_drift_at_zero_progress() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -526,7 +534,7 @@ mod tests {
     #[test]
     fn accumulator_overshoot_alone_does_not_repeat() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -538,7 +546,7 @@ mod tests {
     #[test]
     fn accumulator_reverses_from_the_turning_point_after_an_overshoot() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(-(GESTURE_SWIPE_THRESHOLD + 10), 0),
@@ -557,7 +565,7 @@ mod tests {
     #[test]
     fn accumulator_reversal_survives_jitter_back_toward_the_last_swipe() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -572,7 +580,7 @@ mod tests {
     #[test]
     fn accumulator_reversal_survives_a_rest_halfway() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -586,7 +594,7 @@ mod tests {
     #[test]
     fn accumulator_repeats_a_direction_after_a_rest() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         let t = GESTURE_SWIPE_THRESHOLD + 10;
         assert_eq!(acc.accumulate(t, 0), Some(GestureDirection::Right));
@@ -598,7 +606,7 @@ mod tests {
     #[test]
     fn accumulator_repeat_after_a_rest_ignores_an_abandoned_reversal() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         let t = GESTURE_SWIPE_THRESHOLD + 10;
         assert_eq!(acc.accumulate(t, 0), Some(GestureDirection::Right));
@@ -613,7 +621,7 @@ mod tests {
     #[test]
     fn accumulator_backtracking_counts_against_a_reversal() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         let t = GESTURE_SWIPE_THRESHOLD + 10;
         assert_eq!(acc.accumulate(t, 0), Some(GestureDirection::Right));
@@ -626,7 +634,7 @@ mod tests {
     #[test]
     fn accumulator_net_zero_wobble_after_a_swipe_never_fires() {
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         let t = GESTURE_SWIPE_THRESHOLD + 10;
         assert_eq!(acc.accumulate(t, 0), Some(GestureDirection::Right));
@@ -638,27 +646,107 @@ mod tests {
 
     #[test]
     fn accumulator_does_not_commit_before_the_hold_gate() {
+        let now = Instant::now();
+        for button in [
+            ButtonId::MiddleClick,
+            ButtonId::Back,
+            ButtonId::Forward,
+            ButtonId::DpiToggle,
+            ButtonId::HapticPanel,
+        ] {
+            let mut acc = SwipeAccumulator::default();
+            acc.begin_at(button, now);
+            assert_eq!(acc.accumulate_at(150, 0, now), None, "{button:?}");
+            let deadline = now + GESTURE_HOLD_FOR_SWIPE;
+            let before_deadline = deadline
+                .checked_sub(std::time::Duration::from_nanos(1))
+                .unwrap();
+            assert_eq!(
+                acc.accumulate_at(1, 0, before_deadline),
+                None,
+                "{button:?} must still wait just before the deadline"
+            );
+            assert_eq!(
+                acc.accumulate_at(1, 0, deadline),
+                Some(GestureDirection::Right),
+                "{button:?} must commit at the deadline"
+            );
+            assert!(!acc.end());
+        }
+    }
+
+    #[test]
+    fn thumb_swipe_commits_immediately_in_each_direction() {
+        let now = Instant::now();
+        for (dx, dy, direction) in [
+            (-50, 0, GestureDirection::Left),
+            (50, 0, GestureDirection::Right),
+            (0, -50, GestureDirection::Up),
+            (0, 50, GestureDirection::Down),
+        ] {
+            let mut acc = SwipeAccumulator::default();
+            acc.begin_at(ButtonId::GestureButton, now);
+            assert_eq!(acc.accumulate_at(dx, dy, now), Some(direction));
+            assert!(!acc.end(), "a swipe must not also click on release");
+            assert_eq!(acc.accumulate_at(dx, dy, now), None);
+        }
+    }
+
+    #[test]
+    fn thumb_click_preserves_distance_and_direction_filters() {
+        let now = Instant::now();
+        for (dx, dy) in [(0, 0), (2, -1), (49, 0), (0, -49), (50, 50), (100, 41)] {
+            let mut acc = SwipeAccumulator::default();
+            acc.begin_at(ButtonId::GestureButton, now);
+            assert_eq!(acc.accumulate_at(dx, dy, now), None);
+            assert!(acc.end(), "uncommitted travel still clicks");
+            assert!(!acc.end(), "a second release cannot click");
+        }
+    }
+
+    #[test]
+    fn thumb_swipe_repeats_reverses_and_rearms_without_a_hold_delay() {
+        let now = Instant::now();
         let mut acc = SwipeAccumulator::default();
-        acc.begin(); // held_since = now, so the gate is not yet satisfied
-        // A big delta arriving immediately (a quick click whose cursor drifted)
-        // must not commit.
-        assert_eq!(acc.accumulate(GESTURE_SWIPE_THRESHOLD + 100, 0), None);
-        // Once held long enough, the next delta commits.
-        acc.backdate_hold_for_test();
-        assert!(acc.accumulate(GESTURE_SWIPE_THRESHOLD + 100, 0).is_some());
+        acc.begin_at(ButtonId::GestureButton, now);
+        assert_eq!(acc.accumulate_at(49, 0, now), None);
+        assert_eq!(acc.accumulate_at(1, 0, now), Some(GestureDirection::Right));
+        assert_eq!(acc.accumulate_at(599, 0, now), None);
+        assert_eq!(acc.accumulate_at(1, 0, now), Some(GestureDirection::Right));
+        assert_eq!(acc.accumulate_at(-50, 0, now), Some(GestureDirection::Left));
+        assert_eq!(
+            acc.accumulate_at(-50, 0, now + GESTURE_REARM_PAUSE),
+            Some(GestureDirection::Left)
+        );
+        assert!(!acc.end());
+    }
+
+    #[test]
+    fn next_press_reselects_the_gate_and_clears_thumb_swipe_state() {
+        let now = Instant::now();
+        let mut acc = SwipeAccumulator::default();
+        acc.begin_at(ButtonId::GestureButton, now);
+        assert_eq!(acc.accumulate_at(-50, 0, now), Some(GestureDirection::Left));
+        // A missed release cannot leak the thumb policy into another control.
+        acc.begin_at(ButtonId::Back, now);
+        assert_eq!(acc.accumulate_at(150, 0, now), None);
+        assert!(acc.end());
+        acc.begin_at(ButtonId::GestureButton, now);
+        assert_eq!(acc.accumulate_at(1, 0, now), None);
+        assert!(acc.end(), "neither travel nor the fired latch may leak");
     }
 
     #[test]
     fn accumulator_end_reports_click_only_when_no_swipe_fired() {
         // A hold with only tiny drift never commits → end() is a click.
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(acc.accumulate(2, -1), None);
         assert!(acc.end(), "a hold that never swiped is a click");
 
         // A hold that committed a swipe → end() is not a click.
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert!(acc.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0).is_some());
         assert!(!acc.end(), "a committed swipe must not also click");
@@ -678,7 +766,7 @@ mod tests {
         // several deltas each too small to commit on their own must sum across
         // the hold until the running total crosses the threshold, then commit.
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         // Just under half the threshold: one or two steps never reach it, three do.
         let step = GESTURE_SWIPE_THRESHOLD / 2 - 1;
@@ -698,7 +786,7 @@ mod tests {
         // overflow both an i32 sum and a naive cross-band multiply — both must
         // saturate, not panic (debug builds panic on overflow).
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(
             acc.accumulate(i32::MAX, i32::MAX),
@@ -711,7 +799,7 @@ mod tests {
             "the saturating sum must not panic"
         );
         // A clean axis on a fresh hold still commits with a saturated magnitude.
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         assert_eq!(acc.accumulate(i32::MAX, 0), Some(GestureDirection::Right));
     }
@@ -723,7 +811,7 @@ mod tests {
         // fresh begin() must wipe both the `fired` latch and the travel, so the
         // next press isn't poisoned by the old one.
         let mut acc = SwipeAccumulator::default();
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         // Stale hold commits LEFT (negative dx) and latches `fired`.
         assert_eq!(
@@ -731,7 +819,7 @@ mod tests {
             Some(GestureDirection::Left)
         );
         // No end() — a dropped release, then a fresh press.
-        acc.begin();
+        acc.begin(ButtonId::Back);
         acc.backdate_hold_for_test();
         // Had `fired` leaked this would be None; had the negative travel leaked it
         // would commit Left. Committing Right proves begin() reset both.
@@ -748,7 +836,7 @@ mod tests {
         let mut acc = SwipeAccumulator::default();
         assert!(!acc.end(), "a release with no hold is not a click");
         // A redundant second release after a real hold already ended is inert too.
-        acc.begin();
+        acc.begin(ButtonId::Back);
         assert!(acc.end(), "the held release is a click");
         assert!(!acc.end(), "the redundant second release is not a click");
     }

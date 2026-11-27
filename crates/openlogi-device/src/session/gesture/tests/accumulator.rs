@@ -243,17 +243,49 @@ fn a_same_report_swap_to_the_panel_still_discards_its_contact_jump() {
 }
 
 #[test]
-fn quick_tap_is_a_click_even_while_the_cursor_moves() {
+fn quick_thumb_swipe_commits_before_release() {
+    for (dx, dy, direction) in [
+        (-50, 0, GestureDirection::Left),
+        (50, 0, GestureDirection::Right),
+        (0, -50, GestureDirection::Up),
+        (0, 50, GestureDirection::Down),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut acc = CaptureAccum::default();
+        handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
+        stale_report(&mut acc, &tx);
+        handle_reprog(
+            &mut acc,
+            RawControlEvent::RawXy { dx, dy },
+            GESTURE,
+            &[],
+            &[],
+            &tx,
+        );
+        assert_eq!(
+            next_gesture(&mut rx),
+            Ok(CapturedInput::Gesture(ButtonId::GestureButton, direction)),
+            "a quick swipe must fire while the thumb button is still down"
+        );
+        handle_reprog(&mut acc, release(), GESTURE, &[], &[], &tx);
+        assert!(
+            next_gesture(&mut rx).is_err(),
+            "release must not also click"
+        );
+    }
+}
+
+#[test]
+fn quick_tap_is_a_click_with_small_cursor_drift() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut acc = CaptureAccum::default();
 
     handle_reprog(&mut acc, press(), GESTURE, &[], &[], &tx);
-    // Past the stale report, so the travel below reaches the accumulator and
-    // only the hold-time gate stands between it and a swipe.
+    // Past the stale report, only sub-threshold drift reaches the accumulator.
     stale_report(&mut acc, &tx);
     handle_reprog(
         &mut acc,
-        RawControlEvent::RawXy { dx: 120, dy: 5 },
+        RawControlEvent::RawXy { dx: 10, dy: 5 },
         GESTURE,
         &[],
         &[],
